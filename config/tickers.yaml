@@ -1,0 +1,29 @@
+settings:
+  portfolio_name: "CZB"
+  years: 10
+  scale: millions
+  sec_user_agent: "zb-invest-panel research@zb-invest-panel.local"
+
+tickers:
+  - symbol: WEGE3
+    exchange: B3
+    name: "WEG S.A."
+    cnpj: "84.429.695/0001-11"
+  - symbol: EGIE3
+    exchange: B3
+    name: "Engie Brasil Energia S.A."
+    cnpj: "02.474.103/0001-19"
+  - symbol: EZTC3
+    exchange: B3
+    name: "EZTEC Empreendimentos e Participações S.A."
+    cnpj: "08.312.229/0001-73"
+  - symbol: MDIA3
+    exchange: B3
+    name: "M. Dias Branco"
+    cnpj: "07.206.816/0001-15"    
+  - symbol: GOOGL
+    exchange: NASDAQ
+    name: "Alphabet Inc."
+  - symbol: MSFT
+    exchange: NASDAQ
+    name: "Microsoft Corporation"

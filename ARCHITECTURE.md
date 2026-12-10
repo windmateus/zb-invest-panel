@@ -1,0 +1,201 @@
+# Arquitetura da Aplicação — ZB Invest Panel
+
+Este documento descreve a arquitetura técnica do **ZB Invest Panel**, uma aplicação full-stack para consulta, normalização e visualização de fundamentos e balanços históricos (**10 anos fiscais + TTM**) de ações da **B3** e da **Nasdaq**, utilizando fontes públicas e oficiais.
+
+---
+
+## 1. Visão Geral
+
+```mermaid
+flowchart LR
+    YAML[(config/tickers.yaml)] --> API
+
+    subgraph External["Fontes Externas (100% Gratuitas)"]
+        CVM["CVM Dados Abertos\n(DFP, ITR, FCA)"]
+        SEC["SEC EDGAR\n(XBRL companyfacts)"]
+        YF["Yahoo Finance\n(Cotações e Dividendos)"]
+    end
+
+    subgraph Backend["Backend — FastAPI (Python)"]
+        direction TB
+        API["main.py\nAPI REST + StaticFiles"]
+        SYNC["services/sync.py\nOrquestração"]
+        PCVM["providers/cvm.py"]
+        PSEC["providers/sec_edgar.py"]
+        PMKT["providers/market.py"]
+        CALC["services/calculator.py\nFórmulas Derivadas"]
+        EXP["services/exporter.py\nCSV / XLSX"]
+        DB["db.py\nSQLite"]
+    end
+
+    subgraph Storage["Persistência Local (backend/data/)"]
+        SQLITE[(fundamentals.db)]
+        RAW[(raw/cvm/*.zip\nraw/sec/*.json)]
+    end
+
+    subgraph Frontend["Frontend — React + Vite + Tailwind"]
+        UI["App.tsx + FundamentalsTable.tsx\nTabela 23 colunas"]
+    end
+
+    UI <-->|HTTP JSON / Download| API
+    API --> DB
+    API --> SYNC
+    API --> EXP
+    SYNC --> PCVM
+    SYNC --> PSEC
+    PCVM --> CVM
+    PCVM --> PMKT
+    PSEC --> SEC
+    PSEC --> PMKT
+    PMKT --> YF
+    PCVM --> CALC
+    PSEC --> CALC
+    PCVM <--> RAW
+    PSEC <--> RAW
+    SYNC --> DB
+    DB <--> SQLITE
+```
+
+---
+
+## 2. Estrutura de Diretórios
+
+```text
+zb-invest-panel/
+├── config/
+│   └── tickers.yaml                  # Fonte única de verdade dos ativos monitorados
+├── backend/
+│   ├── app/
+│   │   ├── main.py                   # Entrypoint FastAPI, rotas REST e serviço do frontend
+│   │   ├── config.py                 # Carregamento/validação do tickers.yaml (Pydantic)
+│   │   ├── models.py                 # Contratos de dados (FundamentalRow, TickerSummary, FundamentalsResponse)
+│   │   ├── db.py                     # Acesso SQLite (tabelas ticker_meta e fundamentals)
+│   │   ├── providers/
+│   │   │   ├── cvm.py                # Conector B3: DFP (anual), ITR (TTM) e FCA (CNPJ)
+│   │   │   ├── sec_edgar.py          # Conector EUA: XBRL companyfacts (10-K e 10-Q/TTM)
+│   │   │   └── market.py             # Conector yfinance: cotações históricas e DY
+│   │   └── services/
+│   │       ├── calculator.py         # Fórmulas derivadas padronizadas entre B3 e EUA
+│   │       ├── sync.py               # Orquestração de coleta, persistência e tratamento de erro
+│   │       └── exporter.py           # Geração de planilhas .xlsx (openpyxl) e .csv
+│   ├── data/
+│   │   ├── fundamentals.db           # Banco SQLite com métricas normalizadas
+│   │   └── raw/                      # Cache bruto de ZIPs da CVM e JSONs da SEC
+│   └── requirements.txt
+├── frontend/
+│   ├── src/
+│   │   ├── App.tsx                   # Estado global da tela, seleção de ativos, toolbar e exportação
+│   │   ├── types.ts                  # Tipagem TypeScript espelhando backend/app/models.py
+│   │   ├── api/client.ts             # Cliente HTTP para /api/*
+│   │   └── components/
+│   │       └── FundamentalsTable.tsx # Tabela de 23 colunas (sticky Ano, grupos de cor, skeleton)
+│   ├── vite.config.ts                # Proxy /api -> :8000 (dev) e plugin Tailwind CSS v4
+│   └── dist/                         # Bundle estático servido pelo FastAPI em produção
+├── start.sh                          # Script de inicialização única (http://127.0.0.1:8000)
+├── README.md
+└── ARCHITECTURE.md
+```
+
+---
+
+## 3. Fluxo de Dados
+
+1. **Descoberta de ativos**: o backend lê `config/tickers.yaml` sob demanda (`load_config()`), permitindo adicionar ou remover ações sem reiniciar a aplicação.
+2. **Leitura cache-first (`GET /api/fundamentals/{symbol}`)**:
+   - Consulta as linhas já normalizadas na tabela `fundamentals` do SQLite.
+   - Se o ativo ainda não estiver sincronizado e `auto_sync=true`, aciona automaticamente `sync_ticker()`.
+3. **Sincronização (`POST /api/sync/{symbol}` ou `POST /api/sync`)**:
+   - Roteia pelo campo `exchange`:
+     - `B3` → `providers/cvm.py`
+     - `NASDAQ` / `NYSE` → `providers/sec_edgar.py`
+   - Ambos enriquecem os períodos com **Dividend Yield (DY)** via `providers/market.py` (`yfinance`).
+   - Todas as linhas passam por `services/calculator.py` para garantir padronização de sinais, arredondamento e métricas derivadas.
+   - O resultado é gravado de forma atômica no SQLite (`ticker_meta` + `fundamentals`).
+
+---
+
+## 4. Conectores de Dados e Regras Contábeis
+
+### 4.1 B3 — CVM Dados Abertos (`backend/app/providers/cvm.py`)
+
+- **Resolução de CNPJ**: usa o campo `cnpj` do `tickers.yaml` ou resolve automaticamente via `fca_cia_aberta_valor_mobiliario_{ano}.csv`.
+- **Demonstrações anuais (DFP)**: baixa e mantém em cache local os ZIPs anuais (`DRE`, `BPA`, `BPP`, `DFC_MI` com fallback para `DFC_MD`), sempre priorizando a visão **consolidada (`con`)**, `ORDEM_EXERC == 'ÚLTIMO'` e a maior `VERSAO` (tratando reapresentações).
+- **Normalização de escala**: converte `ESCALA_MOEDA` (`MIL` ÷ 1.000; `UNIDADE` ÷ 1.000.000) para **milhões de reais (R$ Mi)**.
+- **Mapeamento de contas**:
+  - Contas fixas: `3.01` (Receita Líq), `3.05` (EBIT), `3.06` (Res Fin), `3.08` (Impostos), `3.10` (Op Desc), `3.11` (Lucro Líq), `1.01.01 + 1.01.02` (Caixa&Inv), `2.01.04 + 2.02.01` (Dívida), `2.03` (Patrimônio), `6.01` (FCO), `6.03` (FCF).
+  - Contas analíticas por folha (`_get_leaf_sum`): **D&A** (`6.01.01.*`), **Capex** (`6.02.*`) e **Proventos pagos** (`6.03.*`) são extraídos apenas de contas-folha por regex sobre `DS_CONTA`, evitando dupla contagem entre contas-pai e subcontas.
+- **Cálculo de TTM (ITR)**:
+  - Contas de fluxo (DRE/DFC): $\text{TTM} = \text{DFP}_{\text{último ano}} + \text{ITR YTD}_{\text{atual}} - \text{ITR YTD}_{\text{ano anterior}}$.
+  - Contas patrimoniais (BPA/BPP): posição direta do último ITR disponível.
+
+### 4.2 Nasdaq / EUA — SEC EDGAR (`backend/app/providers/sec_edgar.py`)
+
+- **Resolução de CIK**: consulta `company_tickers.json` (com cache local) usando o header `User-Agent` configurado em `tickers.yaml`.
+- **Extração XBRL (`companyfacts/CIK{cik}.json`)**:
+  - Utiliza listas priorizadas de tags `us-gaap` com fallback (ex.: `RevenueFromContractWithCustomerExcludingAssessedTax` → `Revenues` → `SalesRevenueNet`; `PaymentsOfDividends` → `PaymentsOfOrdinaryDividends` → `PaymentsOfDividendsCommonStock`).
+  - Filtra demonstrações anuais (`10-K` / `10-K/A`) com duração entre 330 e 395 dias, preservando o fim do ano fiscal real de cada empresa (ex.: `12/AAAA` para GOOGL, `06/AAAA` para MSFT).
+  - Calcula `Res Fin = PreTax - EBIT`, mantendo consistência aritmética da DRE.
+  - **TTM**: identifica o último `10-Q` posterior ao último `10-K` e aplica a mesma fórmula de fluxo acumulado ($\text{10-K} + \text{YTD atual} - \text{YTD ano anterior}$), usando o balanço instantâneo do último `10-Q`.
+
+### 4.3 Fórmulas Derivadas (`backend/app/services/calculator.py`)
+
+Aplicadas de forma idêntica a todos os ativos:
+
+| Métrica | Regra |
+|---|---|
+| `D&A` | Normalizado como negativo (`-abs(da)`) |
+| `EBITDA` | `EBIT - D&A` (equivalente a `EBIT + \|D&A\|`) |
+| `Mrg EBITDA` | `(EBITDA / Receita Líq) * 100` |
+| `Mrg Líq` | `(Lucro Líq / Receita Líq) * 100` |
+| `ROE` | `(Lucro Líq / Patrimônio) * 100` (quando Patrimônio > 0) |
+| `DL/EBITDA` | `(Dívida - Caixa&Inv) / EBITDA`; retorna `null` (`-`) em situação de caixa líquido (`Caixa&Inv >= Dívida`) ou `EBITDA <= 0` |
+| `Capex` | Normalizado como negativo (`-abs(capex)`) |
+| `FCL` | `FCO + Capex` |
+| `Payout` | `(Proventos / Lucro Líq) * 100` (quando Lucro Líq > 0) |
+| `DY` | `(Soma de dividendos por ação nos 365 dias encerrados no período / Cotação de fechamento no período) * 100` via `yfinance` |
+
+---
+
+## 5. Persistência e Estratégia de Cache
+
+A aplicação utiliza dois níveis de cache local em `backend/data/`:
+
+1. **Cache bruto em disco (`backend/data/raw/`)**:
+   - **CVM**: ZIPs históricos (> 1 ano atrás) têm TTL de **30 dias**; anos corrente/anterior têm TTL de **6 horas**.
+   - **SEC EDGAR**: arquivos `company_tickers.json` e `CIK*.json` têm TTL de **12 horas**.
+2. **Cache normalizado em SQLite (`backend/data/fundamentals.db`)**:
+   - `ticker_meta`: metadados por símbolo (`symbol`, `exchange`, `currency`, `name`, `last_synced_at`, `sync_status`, `sync_error`).
+   - `fundamentals`: linhas normalizadas com chave primária composta `(symbol, period_end, is_ttm)` e as 23 colunas.
+
+---
+
+## 6. API REST (`backend/app/main.py`)
+
+| Método | Rota | Descrição |
+|---|---|---|
+| `GET` | `/api/health` | Healthcheck da API |
+| `GET` | `/api/config` | Retorna configurações globais do `tickers.yaml` (`portfolio_name`, `years`, `scale`) |
+| `GET` | `/api/tickers` | Lista ativos do `tickers.yaml` combinados com status de sincronização no SQLite |
+| `GET` | `/api/fundamentals/{symbol}` | Retorna metadados e linhas dos últimos 10 anos + TTM (`auto_sync=true` por padrão) |
+| `POST` | `/api/sync` | Sincroniza todos os ativos do `tickers.yaml` (`?force=false`) |
+| `POST` | `/api/sync/{symbol}` | Atualiza um ativo específico sob demanda (`?force=true`) |
+| `GET` | `/api/export/{symbol}?format=xlsx\|csv` | Exporta a tabela formatada em Excel ou CSV |
+
+---
+
+## 7. Arquitetura do Frontend (`frontend/`)
+
+- **Stack**: React 19 + TypeScript + Vite + Tailwind CSS v4 + Lucide Icons.
+- **Componentização**:
+  - `App.tsx`: gerencia lista de ativos (agrupados em `B3` e `NASDAQ`), seleção, estado de carregamento/erro, menu de visibilidade de colunas, acionamento de refresh e menu de exportação.
+  - `FundamentalsTable.tsx`: tabela declarativa guiada por metadados (`COLUMNS`), com coluna `Ano` fixa (`sticky left-0`), agrupamento cromático por categoria contábil, formatação condicional por célula, tooltip com valor exato e skeleton animado durante carregamento.
+- **Modos de execução**:
+  - **Integrado (`./start.sh`)**: FastAPI serve diretamente o build estático `frontend/dist` na rota `/` junto com a API em `/api/*` na mesma porta (`8000`).
+  - **Desenvolvimento**: Vite (`npm run dev`) faz proxy de `/api/*` para `http://127.0.0.1:8000`.
+
+---
+
+## 8. Extensibilidade
+
+- **Adicionar novas ações**: editar `config/tickers.yaml` e recarregar a página; na primeira abertura o ativo é sincronizado automaticamente.
+- **Novos provedores de dados**: implementar um módulo em `backend/app/providers/` que retorne `(company_name, list[FundamentalRow])` aplicando `compute_derived_metrics()` e registrá-lo no roteamento de `backend/app/services/sync.py`.
