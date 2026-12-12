@@ -53,14 +53,35 @@ def _download_cvm_zip(doc_type: str, year: int, force: bool = False) -> Optional
         return local_path if local_path.exists() else None
 
 
+def _pick_best_fca_row(matches: pd.DataFrame) -> pd.Series:
+    """Select the most recent active FCA registration row."""
+    df = matches.copy()
+    if "Data_Fim_Negociacao" in df.columns:
+        active = df[df["Data_Fim_Negociacao"].isna() | (df["Data_Fim_Negociacao"].str.strip() == "")]
+        if not active.empty:
+            df = active
+    sort_cols: list[str] = []
+    if "Data_Referencia" in df.columns:
+        sort_cols.append("Data_Referencia")
+    if "Versao" in df.columns:
+        df["_versao_num"] = pd.to_numeric(df["Versao"], errors="coerce").fillna(0).astype(int)
+        sort_cols.append("_versao_num")
+    if sort_cols:
+        df = df.sort_values(sort_cols)
+    return df.iloc[-1]
+
+
 def resolve_b3_cnpj(ticker: TickerConfig) -> tuple[str, str]:
-    """Return (formatted_cnpj, company_name) for a B3 ticker using config or CVM FCA."""
+    """Return (formatted_cnpj, company_name) for a B3 ticker using CVM FCA (or optional config override)."""
     if ticker.cnpj:
         return _normalize_cnpj(ticker.cnpj), ticker.name or ticker.symbol
 
-    sym = ticker.symbol.upper()
+    sym = ticker.symbol.strip().upper()
     current_year = date.today().year
-    for year in (current_year, current_year - 1, current_year - 2):
+    candidate_years = (current_year, current_year - 1, current_year - 2)
+    fca_frames: list[pd.DataFrame] = []
+
+    for year in candidate_years:
         zip_path = _download_cvm_zip("FCA", year)
         if not zip_path:
             continue
@@ -73,18 +94,35 @@ def resolve_b3_cnpj(ticker: TickerConfig) -> tuple[str, str]:
                     df = pd.read_csv(f, sep=";", encoding="latin-1", dtype=str)
             if "Codigo_Negociacao" not in df.columns:
                 continue
-            matches = df[df["Codigo_Negociacao"].str.strip().str.upper() == sym]
+            df["_code_norm"] = df["Codigo_Negociacao"].fillna("").str.strip().str.upper()
+            fca_frames.append(df)
+
+            matches = df[df["_code_norm"] == sym]
             if not matches.empty:
-                row = matches.iloc[-1]
+                row = _pick_best_fca_row(matches)
                 cnpj = _normalize_cnpj(str(row["CNPJ_Companhia"]))
                 name = str(row.get("Nome_Empresarial", "") or ticker.name or sym).strip()
                 return cnpj, name
         except Exception:
             continue
 
+    # Fallback: match by 4-letter ticker root (e.g. units like XXXX11 via XXXX3/XXXX4) if unambiguous
+    root_match = re.match(r"^([A-Z]{4})\d+$", sym)
+    if root_match:
+        root_re = re.compile(rf"^{root_match.group(1)}\d+$")
+        for df in fca_frames:
+            matches = df[df["_code_norm"].str.match(root_re, na=False)]
+            if matches.empty:
+                continue
+            cnpjs = {_normalize_cnpj(str(c)) for c in matches["CNPJ_Companhia"].dropna()}
+            if len(cnpjs) == 1:
+                row = _pick_best_fca_row(matches)
+                cnpj = _normalize_cnpj(str(row["CNPJ_Companhia"]))
+                name = str(row.get("Nome_Empresarial", "") or ticker.name or sym).strip()
+                return cnpj, name
+
     raise ValueError(
-        f"Não foi possível resolver o CNPJ para {sym} via CVM FCA. "
-        f"Informe o campo 'cnpj' para {sym} em config/tickers.yaml."
+        f"Não foi possível resolver o CNPJ para {sym} automaticamente via CVM FCA."
     )
 
 

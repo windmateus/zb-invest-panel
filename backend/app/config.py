@@ -2,7 +2,7 @@ from pathlib import Path
 from typing import Literal, Optional
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = PROJECT_ROOT / "config" / "tickers.yaml"
@@ -20,6 +20,16 @@ class TickerConfig(BaseModel):
     cvm_code: Optional[str] = None
     cik: Optional[str] = None
 
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _normalize_symbol(cls, v: str) -> str:
+        return str(v).strip().upper()
+
+    @field_validator("exchange", mode="before")
+    @classmethod
+    def _normalize_exchange(cls, v: str) -> str:
+        return str(v).strip().upper()
+
     @property
     def currency(self) -> str:
         return "BRL" if self.exchange == "B3" else "USD"
@@ -28,6 +38,8 @@ class TickerConfig(BaseModel):
     def yf_symbol(self) -> str:
         if self.exchange == "B3" and not self.symbol.endswith(".SA"):
             return f"{self.symbol}.SA"
+        if self.exchange != "B3":
+            return self.symbol.replace(".", "-")
         return self.symbol
 
 

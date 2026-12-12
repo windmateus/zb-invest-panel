@@ -109,8 +109,9 @@ export default function App() {
 
   const groupedTickers = useMemo(() => {
     const b3 = tickers.filter((t) => t.exchange === 'B3');
-    const us = tickers.filter((t) => t.exchange !== 'B3');
-    return { b3, us };
+    const nasdaq = tickers.filter((t) => t.exchange === 'NASDAQ');
+    const nyse = tickers.filter((t) => t.exchange === 'NYSE');
+    return { b3, nasdaq, nyse };
   }, [tickers]);
 
   async function handleRefresh() {
@@ -195,7 +196,9 @@ export default function App() {
                       className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
                         exchange === 'B3'
                           ? 'bg-emerald-100 text-emerald-800'
-                          : 'bg-blue-100 text-blue-800'
+                          : exchange === 'NYSE'
+                            ? 'bg-indigo-100 text-indigo-800'
+                            : 'bg-blue-100 text-blue-800'
                       }`}
                     >
                       {exchange}
@@ -212,7 +215,7 @@ export default function App() {
             </div>
           </div>
 
-          {/* Quick ticker selector pills grouped by B3 / Nasdaq */}
+          {/* Quick ticker selector pills grouped by B3 / Nasdaq / NYSE */}
           <div className="flex flex-wrap items-center gap-2">
             {groupedTickers.b3.length > 0 && (
               <div className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white p-1">
@@ -236,12 +239,12 @@ export default function App() {
               </div>
             )}
 
-            {groupedTickers.us.length > 0 && (
+            {groupedTickers.nasdaq.length > 0 && (
               <div className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white p-1">
                 <span className="px-2 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
                   NASDAQ
                 </span>
-                {groupedTickers.us.map((t) => (
+                {groupedTickers.nasdaq.map((t) => (
                   <button
                     key={t.symbol}
                     type="button"
@@ -249,6 +252,28 @@ export default function App() {
                     className={`cursor-pointer rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
                       selectedSymbol === t.symbol
                         ? 'bg-blue-700 text-white shadow-xs'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    {t.symbol}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {groupedTickers.nyse.length > 0 && (
+              <div className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white p-1">
+                <span className="px-2 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                  NYSE
+                </span>
+                {groupedTickers.nyse.map((t) => (
+                  <button
+                    key={t.symbol}
+                    type="button"
+                    onClick={() => setSelectedSymbol(t.symbol)}
+                    className={`cursor-pointer rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
+                      selectedSymbol === t.symbol
+                        ? 'bg-indigo-700 text-white shadow-xs'
                         : 'text-slate-600 hover:bg-slate-100'
                     }`}
                   >

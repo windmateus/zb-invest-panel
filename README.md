@@ -1,9 +1,9 @@
 # ZB Invest Panel — Fundamentos e Balanço (10 Anos + TTM)
 
-Painel web de análise fundamentalista histórica (10 anos + TTM) para ações da **B3** e **Nasdaq**, usando fontes 100% gratuitas e oficiais:
+Painel web de análise fundamentalista histórica (10 anos + TTM) para ações da **B3**, **Nasdaq** e **NYSE**, usando fontes 100% gratuitas e oficiais:
 
 - **B3**: Dados Abertos da **CVM** (`DFP` anual + `ITR` trimestral para TTM) + `yfinance` para cotações/DY.
-- **Nasdaq / EUA**: **SEC EDGAR** (`XBRL companyfacts`, `10-K` + `10-Q` para TTM) + `yfinance` para cotações/DY.
+- **Nasdaq / NYSE (EUA)**: **SEC EDGAR** (`XBRL companyfacts`, `10-K` + `10-Q` para TTM) + `yfinance` para cotações/DY.
 
 > Para detalhes de arquitetura, fluxo de dados, regras contábeis e cache, consulte [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
@@ -30,9 +30,11 @@ tickers:
     exchange: NASDAQ
   - symbol: MSFT
     exchange: NASDAQ
+  - symbol: KO
+    exchange: NYSE
 ```
 
-> Para ações da B3, o CNPJ é resolvido automaticamente via CVM FCA (ou pode ser informado manualmente no campo `cnpj`). Para ações dos EUA, o CIK é resolvido automaticamente via SEC EDGAR.
+> Para ações da B3, não é necessário informar o CNPJ: ele é resolvido automaticamente via CVM FCA. Para ações dos EUA (Nasdaq e NYSE), o CIK é resolvido automaticamente via SEC EDGAR.
 
 ## Configuração do ambiente
 

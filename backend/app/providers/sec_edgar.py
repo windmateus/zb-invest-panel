@@ -1,6 +1,6 @@
 import json
 import time
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -44,9 +44,11 @@ def resolve_sec_cik(ticker: TickerConfig, user_agent: str) -> tuple[str, str]:
 
     tickers_path = SEC_RAW_DIR / "company_tickers.json"
     data = _fetch_json_cached(SEC_TICKERS_URL, tickers_path, user_agent, force=False)
-    sym = ticker.symbol.upper()
+    sym = ticker.symbol.strip().upper()
+    candidates = {sym, sym.replace(".", "-"), sym.replace("-", ".")}
     for entry in data.values():
-        if str(entry.get("ticker", "")).upper() == sym:
+        entry_ticker = str(entry.get("ticker", "")).strip().upper()
+        if entry_ticker in candidates:
             cik = str(int(entry["cik_str"])).zfill(10)
             title = str(entry.get("title", "") or ticker.name or sym).strip()
             return cik, title
@@ -152,7 +154,7 @@ def _extract_ytd_flow(
         end = e.get("end")
         if not start or not end:
             continue
-        if abs((date.fromisoformat(end) - t_dt).days) > 7:
+        if abs((date.fromisoformat(end) - t_dt).days) > 12:
             continue
         days = _days_between(start, end)
         if abs(days - expected_days) > tolerance:
@@ -232,8 +234,14 @@ TAGS_SHORT_INV = [
     "ShortTermInvestments",
     "AvailableForSaleSecuritiesDebtSecuritiesCurrent",
 ]
-TAGS_DEBT_CP = ["LongTermDebtCurrent", "DebtCurrent", "ShortTermBorrowings", "CommercialPaper"]
-TAGS_DEBT_LP = ["LongTermDebtNoncurrent", "LongTermDebt"]
+TAGS_DEBT_ST = ["ShortTermBorrowings", "NotesAndLoansPayable", "CommercialPaper"]
+TAGS_DEBT_CP = ["LongTermDebtCurrent", "LongTermDebtAndCapitalLeaseObligationsCurrent"]
+TAGS_DEBT_CURRENT_TOTAL = ["DebtCurrent"]
+TAGS_DEBT_LP_NC = ["LongTermDebtNoncurrent", "LongTermDebtAndCapitalLeaseObligations"]
+TAGS_DEBT_LT_TOTAL = [
+    "LongTermDebt",
+    "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
+]
 TAGS_FCO = ["NetCashProvidedByUsedInOperatingActivities"]
 TAGS_CAPEX = [
     "PaymentsToAcquirePropertyPlantAndEquipment",
@@ -260,15 +268,36 @@ def _combine_cash(
 
 
 def _combine_debt(
+    debt_st: dict[str, float],
     debt_cp: dict[str, float],
-    debt_lp: dict[str, float],
+    debt_curr_total: dict[str, float],
+    debt_lp_nc: dict[str, float],
+    debt_lt_total: dict[str, float],
     target_end: str,
 ) -> Optional[float]:
+    st = _nearest_value(debt_st, target_end)
     cp = _nearest_value(debt_cp, target_end)
-    lp = _nearest_value(debt_lp, target_end)
-    if cp is None and lp is None:
-        return None
-    return (cp or 0.0) + (lp or 0.0)
+    curr_total = _nearest_value(debt_curr_total, target_end)
+    lp_nc = _nearest_value(debt_lp_nc, target_end)
+    lt_total = _nearest_value(debt_lt_total, target_end)
+
+    if lp_nc is not None:
+        if cp is not None:
+            return (st or 0.0) + cp + lp_nc
+        if curr_total is not None:
+            return curr_total + lp_nc
+        return (st or 0.0) + lp_nc
+
+    if lt_total is not None:
+        return (st or 0.0) + lt_total
+
+    if cp is not None:
+        return (st or 0.0) + cp
+    if curr_total is not None:
+        return curr_total
+    if st is not None:
+        return st
+    return None
 
 
 def fetch_sec_fundamentals(
@@ -301,8 +330,11 @@ def fetch_sec_fundamentals(
     cash_comb_map = _extract_instant(facts, TAGS_CASH_COMBINED, ("10-K", "10-K/A"))
     cash_only_map = _extract_instant(facts, TAGS_CASH_ONLY, ("10-K", "10-K/A"))
     short_inv_map = _extract_instant(facts, TAGS_SHORT_INV, ("10-K", "10-K/A"))
+    debt_st_map = _extract_instant(facts, TAGS_DEBT_ST, ("10-K", "10-K/A"))
     debt_cp_map = _extract_instant(facts, TAGS_DEBT_CP, ("10-K", "10-K/A"))
-    debt_lp_map = _extract_instant(facts, TAGS_DEBT_LP, ("10-K", "10-K/A"))
+    debt_curr_total_map = _extract_instant(facts, TAGS_DEBT_CURRENT_TOTAL, ("10-K", "10-K/A"))
+    debt_lp_nc_map = _extract_instant(facts, TAGS_DEBT_LP_NC, ("10-K", "10-K/A"))
+    debt_lt_total_map = _extract_instant(facts, TAGS_DEBT_LT_TOTAL, ("10-K", "10-K/A"))
 
     fco_map = _extract_annual_flow(facts, TAGS_FCO)
     capex_map = _extract_annual_flow(facts, TAGS_CAPEX)
@@ -322,7 +354,7 @@ def fetch_sec_fundamentals(
     if q_info:
         q_end, ytd_days = q_info
         q_dt = date.fromisoformat(q_end)
-        prior_q_end = date(q_dt.year - 1, q_dt.month, min(q_dt.day, 28)).isoformat()
+        prior_q_end = (q_dt - timedelta(days=365)).isoformat()
 
         def _ttm_flow(annual_map: dict[str, float], tags: list[str], default_zero: bool = False) -> Optional[float]:
             base = _nearest_value(annual_map, latest_10k_end)
@@ -354,8 +386,11 @@ def fetch_sec_fundamentals(
         q_cash_comb = _extract_instant(facts, TAGS_CASH_COMBINED, ("10-Q", "10-Q/A"))
         q_cash_only = _extract_instant(facts, TAGS_CASH_ONLY, ("10-Q", "10-Q/A"))
         q_short_inv = _extract_instant(facts, TAGS_SHORT_INV, ("10-Q", "10-Q/A"))
+        q_debt_st = _extract_instant(facts, TAGS_DEBT_ST, ("10-Q", "10-Q/A"))
         q_debt_cp = _extract_instant(facts, TAGS_DEBT_CP, ("10-Q", "10-Q/A"))
-        q_debt_lp = _extract_instant(facts, TAGS_DEBT_LP, ("10-Q", "10-Q/A"))
+        q_debt_curr_total = _extract_instant(facts, TAGS_DEBT_CURRENT_TOTAL, ("10-Q", "10-Q/A"))
+        q_debt_lp_nc = _extract_instant(facts, TAGS_DEBT_LP_NC, ("10-Q", "10-Q/A"))
+        q_debt_lt_total = _extract_instant(facts, TAGS_DEBT_LT_TOTAL, ("10-Q", "10-Q/A"))
 
         t_res_fin = (t_pretax - t_ebit) if (t_pretax is not None and t_ebit is not None) else None
         ttm_end = q_end
@@ -369,7 +404,14 @@ def fetch_sec_fundamentals(
             "lucro_liq": t_net,
             "patrimonio": _nearest_value(q_eq, q_end),
             "caixa_inv": _combine_cash(q_cash_comb, q_cash_only, q_short_inv, q_end),
-            "divida": _combine_debt(q_debt_cp, q_debt_lp, q_end),
+            "divida": _combine_debt(
+                q_debt_st,
+                q_debt_cp,
+                q_debt_curr_total,
+                q_debt_lp_nc,
+                q_debt_lt_total,
+                q_end,
+            ),
             "fco": t_fco,
             "capex": -abs(t_capex) if t_capex is not None else None,
             "fcf": t_fcf,
@@ -402,7 +444,14 @@ def fetch_sec_fundamentals(
             lucro_liq=_nearest_value(netinc_map, end_str),
             patrimonio=_nearest_value(eq_map, end_str),
             caixa_inv=_combine_cash(cash_comb_map, cash_only_map, short_inv_map, end_str),
-            divida=_combine_debt(debt_cp_map, debt_lp_map, end_str),
+            divida=_combine_debt(
+                debt_st_map,
+                debt_cp_map,
+                debt_curr_total_map,
+                debt_lp_nc_map,
+                debt_lt_total_map,
+                end_str,
+            ),
             fco=_nearest_value(fco_map, end_str),
             capex=-abs(capex_val) if capex_val is not None else None,
             fcf=_nearest_value(fcf_map, end_str),

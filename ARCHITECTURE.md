@@ -1,6 +1,6 @@
 # Arquitetura da Aplicação — ZB Invest Panel
 
-Este documento descreve a arquitetura técnica do **ZB Invest Panel**, uma aplicação full-stack para consulta, normalização e visualização de fundamentos e balanços históricos (**10 anos fiscais + TTM**) de ações da **B3** e da **Nasdaq**, utilizando fontes públicas e oficiais.
+Este documento descreve a arquitetura técnica do **ZB Invest Panel**, uma aplicação full-stack para consulta, normalização e visualização de fundamentos e balanços históricos (**10 anos fiscais + TTM**) de ações da **B3**, **Nasdaq** e **NYSE**, utilizando fontes públicas e oficiais.
 
 ---
 
@@ -118,7 +118,7 @@ zb-invest-panel/
 
 ### 4.1 B3 — CVM Dados Abertos (`backend/app/providers/cvm.py`)
 
-- **Resolução de CNPJ**: usa o campo `cnpj` do `tickers.yaml` ou resolve automaticamente via `fca_cia_aberta_valor_mobiliario_{ano}.csv`.
+- **Resolução de CNPJ**: resolve automaticamente via `fca_cia_aberta_valor_mobiliario_{ano}.csv` (sem necessidade de informar `cnpj` em `config/tickers.yaml`, com suporte opcional a override e fallback por raiz de 4 letras do ticker).
 - **Demonstrações anuais (DFP)**: baixa e mantém em cache local os ZIPs anuais (`DRE`, `BPA`, `BPP`, `DFC_MI` com fallback para `DFC_MD`), sempre priorizando a visão **consolidada (`con`)**, `ORDEM_EXERC == 'ÚLTIMO'` e a maior `VERSAO` (tratando reapresentações).
 - **Normalização de escala**: converte `ESCALA_MOEDA` (`MIL` ÷ 1.000; `UNIDADE` ÷ 1.000.000) para **milhões de reais (R$ Mi)**.
 - **Mapeamento de contas**:
@@ -128,7 +128,7 @@ zb-invest-panel/
   - Contas de fluxo (DRE/DFC): $\text{TTM} = \text{DFP}_{\text{último ano}} + \text{ITR YTD}_{\text{atual}} - \text{ITR YTD}_{\text{ano anterior}}$.
   - Contas patrimoniais (BPA/BPP): posição direta do último ITR disponível.
 
-### 4.2 Nasdaq / EUA — SEC EDGAR (`backend/app/providers/sec_edgar.py`)
+### 4.2 Nasdaq / NYSE (EUA) — SEC EDGAR (`backend/app/providers/sec_edgar.py`)
 
 - **Resolução de CIK**: consulta `company_tickers.json` (com cache local) usando o header `User-Agent` configurado em `tickers.yaml`.
 - **Extração XBRL (`companyfacts/CIK{cik}.json`)**:
@@ -187,7 +187,7 @@ A aplicação utiliza dois níveis de cache local em `backend/data/`:
 
 - **Stack**: React 19 + TypeScript + Vite + Tailwind CSS v4 + Lucide Icons.
 - **Componentização**:
-  - `App.tsx`: gerencia lista de ativos (agrupados em `B3` e `NASDAQ`), seleção, estado de carregamento/erro, menu de visibilidade de colunas, acionamento de refresh e menu de exportação.
+  - `App.tsx`: gerencia lista de ativos (agrupados em `B3`, `NASDAQ` e `NYSE`), seleção, estado de carregamento/erro, menu de visibilidade de colunas, acionamento de refresh e menu de exportação.
   - `FundamentalsTable.tsx`: tabela declarativa guiada por metadados (`COLUMNS`), com coluna `Ano` fixa (`sticky left-0`), agrupamento cromático por categoria contábil, formatação condicional por célula, tooltip com valor exato e skeleton animado durante carregamento.
 - **Modos de execução**:
   - **Integrado (`./start.sh`)**: FastAPI serve diretamente o build estático `frontend/dist` na rota `/` junto com a API em `/api/*` na mesma porta (`8000`).
