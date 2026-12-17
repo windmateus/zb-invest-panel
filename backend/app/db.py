@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from app.config import DATA_DIR, DB_PATH
-from app.models import FundamentalRow
+from app.models import FundamentalRow, PricePoint
 
 
 def _connect() -> sqlite3.Connection:
@@ -55,6 +55,18 @@ def init_db() -> None:
                 payout REAL,
                 dy REAL,
                 PRIMARY KEY (symbol, period_end, is_ttm)
+            );
+            CREATE TABLE IF NOT EXISTS price_cache_meta (
+                symbol TEXT PRIMARY KEY,
+                years INTEGER NOT NULL DEFAULT 10,
+                last_synced_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS price_history (
+                symbol TEXT NOT NULL,
+                trade_date TEXT NOT NULL,
+                close REAL NOT NULL,
+                PRIMARY KEY (symbol, trade_date)
             );
             """
         )
@@ -211,3 +223,46 @@ def get_fundamentals(symbol: str) -> list[FundamentalRow]:
             )
             for r in rows
         ]
+
+
+def save_price_history(symbol: str, years: int, points: list[PricePoint]) -> str:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO price_cache_meta (symbol, years, last_synced_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(symbol) DO UPDATE SET
+                years = excluded.years,
+                last_synced_at = excluded.last_synced_at
+            """,
+            (symbol, years, now_iso),
+        )
+        conn.execute("DELETE FROM price_history WHERE symbol = ?", (symbol,))
+        conn.executemany(
+            "INSERT INTO price_history (symbol, trade_date, close) VALUES (?, ?, ?)",
+            [(symbol, p.date, p.close) for p in points],
+        )
+    return now_iso
+
+
+def get_price_cache_meta(symbol: str) -> Optional[dict]:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM price_cache_meta WHERE symbol = ?",
+            (symbol,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def get_price_history(symbol: str) -> list[PricePoint]:
+    with _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT trade_date, close FROM price_history
+            WHERE symbol = ?
+            ORDER BY trade_date ASC
+            """,
+            (symbol,),
+        ).fetchall()
+        return [PricePoint(date=r["trade_date"], close=r["close"]) for r in rows]

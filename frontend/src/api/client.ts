@@ -1,4 +1,9 @@
-import type { AppConfig, FundamentalsResponse, TickerSummary } from '../types';
+import type {
+  AppConfig,
+  FundamentalsResponse,
+  PriceHistoryResponse,
+  TickerSummary,
+} from '../types';
 
 const BASE = '/api';
 
@@ -29,6 +34,16 @@ export async function fetchTickers(): Promise<TickerSummary[]> {
 export async function fetchFundamentals(symbol: string): Promise<FundamentalsResponse> {
   const res = await fetch(`${BASE}/fundamentals/${encodeURIComponent(symbol)}`);
   return handleJson<FundamentalsResponse>(res);
+}
+
+export async function fetchPriceHistory(
+  symbol: string,
+  years = 10,
+  force = false,
+): Promise<PriceHistoryResponse> {
+  const params = new URLSearchParams({ years: String(years), force: String(force) });
+  const res = await fetch(`${BASE}/prices/${encodeURIComponent(symbol)}?${params.toString()}`);
+  return handleJson<PriceHistoryResponse>(res);
 }
 
 export async function syncTicker(symbol: string, force = true): Promise<FundamentalsResponse> {

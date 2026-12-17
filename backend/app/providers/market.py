@@ -1,8 +1,36 @@
-from datetime import date, timedelta
+from datetime import date
 from typing import Optional
 
 import pandas as pd
 import yfinance as yf
+
+from app.models import PricePoint
+
+
+def fetch_price_history(yf_symbol: str, years: int = 10) -> list[PricePoint]:
+    """Fetch historical daily closing prices (split-adjusted) for the last `years` years via yfinance."""
+    ticker = yf.Ticker(yf_symbol)
+    hist = ticker.history(period=f"{years}y", auto_adjust=False)
+
+    if hist is None or hist.empty or "Close" not in hist.columns:
+        return []
+
+    idx = pd.to_datetime(hist.index)
+    if getattr(idx, "tz", None) is not None:
+        idx = idx.tz_localize(None)
+
+    closes = pd.Series(hist["Close"].values, index=idx).dropna()
+    if closes.empty:
+        return []
+
+    # Deduplicate by calendar date keeping last entry, sorted chronologically
+    deduped: dict[str, float] = {}
+    for ts, val in closes.items():
+        price = float(val)
+        if price > 0:
+            deduped[ts.strftime("%Y-%m-%d")] = round(price, 4)
+
+    return [PricePoint(date=d, close=p) for d, p in sorted(deduped.items())]
 
 
 def fetch_market_dy(

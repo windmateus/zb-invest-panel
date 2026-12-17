@@ -8,9 +8,15 @@ tickers:
   - symbol: WEGE3
     exchange: B3
     name: "WEG S.A."
+  - symbol: ITUB3
+    exchange: B3
+    name: "Banco Itau Unibanco"
   - symbol: EGIE3
     exchange: B3
     name: "Engie Brasil Energia S.A."
+  - symbol: GRND3
+    exchange: B3
+    name: "Grendene"
   - symbol: EZTC3
     exchange: B3
     name: "EZTEC Empreendimentos e Participações S.A."
@@ -20,6 +26,9 @@ tickers:
   - symbol: LREN3
     exchange: B3
     name: "Lojas Renner"
+  - symbol: CVCB3
+    exchange: B3
+    name: "CVC Brasil"
   - symbol: GOOGL
     exchange: NASDAQ
     name: "Alphabet Inc."
@@ -29,3 +38,6 @@ tickers:
   - symbol: KO
     exchange: NYSE
     name: "The Coca-Cola Company"
+  - symbol: SBUX
+    exchange: NYSE
+    name: "Starbucks Corporation"

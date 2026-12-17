@@ -88,7 +88,8 @@ zb-invest-panel/
 │   │   ├── types.ts                  # Tipagem TypeScript espelhando backend/app/models.py
 │   │   ├── api/client.ts             # Cliente HTTP para /api/*
 │   │   └── components/
-│   │       └── FundamentalsTable.tsx # Tabela de 23 colunas (sticky Ano, grupos de cor, skeleton)
+│   │       ├── FundamentalsTable.tsx # Tabela de 23 colunas (sticky Ano, grupos de cor, skeleton)
+│   │       └── PriceChart.tsx        # Gráfico interativo de cotações históricas (últimos 10 anos)
 │   ├── vite.config.ts                # Proxy /api -> :8000 (dev) e plugin Tailwind CSS v4
 │   └── dist/                         # Bundle estático servido pelo FastAPI em produção
 ├── start.sh                          # Script de inicialização única (http://127.0.0.1:8000)
@@ -166,6 +167,7 @@ A aplicação utiliza dois níveis de cache local em `backend/data/`:
 2. **Cache normalizado em SQLite (`backend/data/fundamentals.db`)**:
    - `ticker_meta`: metadados por símbolo (`symbol`, `exchange`, `currency`, `name`, `last_synced_at`, `sync_status`, `sync_error`).
    - `fundamentals`: linhas normalizadas com chave primária composta `(symbol, period_end, is_ttm)` e as 23 colunas.
+   - `price_cache_meta` e `price_history`: série histórica diária de cotações dos últimos 10 anos (TTL de 6 horas).
 
 ---
 
@@ -177,6 +179,7 @@ A aplicação utiliza dois níveis de cache local em `backend/data/`:
 | `GET` | `/api/config` | Retorna configurações globais do `tickers.yaml` (`portfolio_name`, `years`, `scale`) |
 | `GET` | `/api/tickers` | Lista ativos do `tickers.yaml` combinados com status de sincronização no SQLite |
 | `GET` | `/api/fundamentals/{symbol}` | Retorna metadados e linhas dos últimos 10 anos + TTM (`auto_sync=true` por padrão) |
+| `GET` | `/api/prices/{symbol}` | Retorna série histórica de cotações diárias dos últimos 10 anos (`?years=10&force=false`) |
 | `POST` | `/api/sync` | Sincroniza todos os ativos do `tickers.yaml` (`?force=false`) |
 | `POST` | `/api/sync/{symbol}` | Atualiza um ativo específico sob demanda (`?force=true`) |
 | `GET` | `/api/export/{symbol}?format=xlsx\|csv` | Exporta a tabela formatada em Excel ou CSV |
@@ -189,6 +192,7 @@ A aplicação utiliza dois níveis de cache local em `backend/data/`:
 - **Componentização**:
   - `App.tsx`: gerencia lista de ativos (agrupados em `B3`, `NASDAQ` e `NYSE`), seleção, estado de carregamento/erro, menu de visibilidade de colunas, acionamento de refresh e menu de exportação.
   - `FundamentalsTable.tsx`: tabela declarativa guiada por metadados (`COLUMNS`), com coluna `Ano` fixa (`sticky left-0`), agrupamento cromático por categoria contábil, formatação condicional por célula, tooltip com valor exato e skeleton animado durante carregamento.
+  - `PriceChart.tsx`: gráfico SVG responsivo de área/linha exibido abaixo da tabela com a cotação histórica dos últimos 10 anos, seletor de janela (`1A`, `3A`, `5A`, `10A`), métricas de resumo (último fechamento, variação, CAGR, mínima e máxima) e crosshair com tooltip interativo.
 - **Modos de execução**:
   - **Integrado (`./start.sh`)**: FastAPI serve diretamente o build estático `frontend/dist` na rota `/` junto com a API em `/api/*` na mesma porta (`8000`).
   - **Desenvolvimento**: Vite (`npm run dev`) faz proxy de `/api/*` para `http://127.0.0.1:8000`.

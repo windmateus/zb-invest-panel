@@ -65,3 +65,18 @@ class FundamentalsResponse(BaseModel):
     scale: str = "millions"
     last_synced_at: Optional[str] = None
     rows: list[FundamentalRow]
+
+
+class PricePoint(BaseModel):
+    date: str  # ISO date YYYY-MM-DD
+    close: float
+
+
+class PriceHistoryResponse(BaseModel):
+    symbol: str
+    exchange: str
+    currency: str
+    name: str
+    years: int = 10
+    last_synced_at: Optional[str] = None
+    points: list[PricePoint]

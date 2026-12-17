@@ -52,3 +52,18 @@ export interface FundamentalsResponse {
   last_synced_at: string | null;
   rows: FundamentalRow[];
 }
+
+export interface PricePoint {
+  date: string;
+  close: number;
+}
+
+export interface PriceHistoryResponse {
+  symbol: string;
+  exchange: string;
+  currency: string;
+  name: string;
+  years: number;
+  last_synced_at: string | null;
+  points: PricePoint[];
+}

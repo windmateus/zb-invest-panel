@@ -11,6 +11,7 @@ import {
 import {
   fetchConfig,
   fetchFundamentals,
+  fetchPriceHistory,
   fetchTickers,
   getExportUrl,
   syncTicker,
@@ -20,7 +21,8 @@ import {
   FundamentalsTable,
   type ColumnKey,
 } from './components/FundamentalsTable';
-import type { FundamentalsResponse, TickerSummary } from './types';
+import { PriceChart } from './components/PriceChart';
+import type { FundamentalsResponse, PricePoint, TickerSummary } from './types';
 
 function formatSyncDate(iso: string | null): string {
   if (!iso) return 'Não sincronizado';
@@ -43,6 +45,9 @@ export default function App() {
   const [selectedSymbol, setSelectedSymbol] = useState<string>('');
   const [data, setData] = useState<FundamentalsResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const [pricePoints, setPricePoints] = useState<PricePoint[]>([]);
+  const [priceLoading, setPriceLoading] = useState<boolean>(true);
+  const [priceError, setPriceError] = useState<string | null>(null);
   const [syncing, setSyncing] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [showColumnsMenu, setShowColumnsMenu] = useState<boolean>(false);
@@ -72,12 +77,14 @@ export default function App() {
           setSelectedSymbol((prev) => prev || list[0].symbol);
         } else {
           setLoading(false);
+          setPriceLoading(false);
         }
       })
       .catch((err: unknown) => {
         if (!active) return;
         setError(err instanceof Error ? err.message : 'Erro ao carregar lista de ativos');
         setLoading(false);
+        setPriceLoading(false);
       });
     return () => {
       active = false;
@@ -89,6 +96,9 @@ export default function App() {
     let active = true;
     setLoading(true);
     setError(null);
+    setPriceLoading(true);
+    setPriceError(null);
+
     fetchFundamentals(selectedSymbol)
       .then((res) => {
         if (!active) return;
@@ -102,6 +112,21 @@ export default function App() {
       .finally(() => {
         if (active) setLoading(false);
       });
+
+    fetchPriceHistory(selectedSymbol, 10, false)
+      .then((res) => {
+        if (!active) return;
+        setPricePoints(res.points);
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        setPriceError(err instanceof Error ? err.message : 'Erro ao carregar cotações');
+        setPricePoints([]);
+      })
+      .finally(() => {
+        if (active) setPriceLoading(false);
+      });
+
     return () => {
       active = false;
     };
@@ -118,9 +143,17 @@ export default function App() {
     if (!selectedSymbol || syncing) return;
     setSyncing(true);
     setError(null);
+    setPriceError(null);
     try {
-      const updated = await syncTicker(selectedSymbol, true);
+      const [updated, priceRes] = await Promise.all([
+        syncTicker(selectedSymbol, true),
+        fetchPriceHistory(selectedSymbol, 10, true).catch((err: unknown) => {
+          setPriceError(err instanceof Error ? err.message : 'Falha ao atualizar cotações');
+          return null;
+        }),
+      ]);
       setData(updated);
+      if (priceRes) setPricePoints(priceRes.points);
       const refreshedList = await fetchTickers();
       setTickers(refreshedList);
     } catch (err: unknown) {
@@ -431,14 +464,25 @@ export default function App() {
           currency={currency}
         />
 
+        {/* 10-year historical price chart */}
+        {selectedSymbol && (
+          <PriceChart
+            symbol={selectedSymbol}
+            currency={currency}
+            points={pricePoints}
+            loading={priceLoading || syncing}
+            error={priceError}
+          />
+        )}
+
         {/* Footer metadata */}
         <footer className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
           <div>
             Fonte:{' '}
             <span className="font-medium text-slate-500">
               {exchange === 'B3'
-                ? 'CVM Dados Abertos (DFP/ITR) + Yahoo Finance (DY)'
-                : 'SEC EDGAR XBRL (10-K/10-Q) + Yahoo Finance (DY)'}
+                ? 'CVM Dados Abertos (DFP/ITR) + Yahoo Finance (Cotações/DY)'
+                : 'SEC EDGAR XBRL (10-K/10-Q) + Yahoo Finance (Cotações/DY)'}
             </span>
             {' · '}Ativos configurados em{' '}
             <code className="rounded bg-slate-200/70 px-1 py-0.5 text-slate-600">

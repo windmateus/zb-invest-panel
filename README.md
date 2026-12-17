@@ -49,14 +49,17 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-> **Nota (Debian/Ubuntu sem `python3-venv`/`ensurepip`)**: se o comando acima falhar por falta do `ensurepip` e você já tiver o `pip` disponível via `python3 -m pip`, crie o ambiente virtual com `--without-pip`:
+> **Nota (Debian/Ubuntu sem `python3-venv`/`ensurepip`)**: se o comando acima falhar por falta do `ensurepip` e você já tiver o `pip` disponível no Python do sistema (`/usr/bin/python3 -m pip`), desative qualquer `.venv` ativa no terminal e crie o ambiente virtual com `--without-pip` usando explicitamente `/usr/bin/python3`:
 >
 > ```bash
+> deactivate 2>/dev/null || true
 > cd backend
 > rm -rf .venv
-> python3 -m venv --without-pip .venv
-> python3 -m pip --python .venv/bin/python install pip -r requirements.txt
+> /usr/bin/python3 -m venv --without-pip .venv
+> /usr/bin/python3 -m pip --python .venv/bin/python install pip -r requirements.txt
 > ```
+>
+> *(Usar `/usr/bin/python3` evita o erro `.venv/bin/python3: No module named pip` caso uma `.venv` já estivesse ativada no `PATH` do terminal.)*
 >
 > Evite copiar o diretório `backend/.venv` entre máquinas ou caminhos diferentes — se aparecer o erro `interpretador incorreto: Arquivo ou diretório inexistente`, recrie a `.venv` seguindo os passos acima.
 
