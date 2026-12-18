@@ -5,7 +5,7 @@ Painel web de análise fundamentalista histórica (10 anos + TTM) para ações d
 - **B3**: Dados Abertos da **CVM** (`DFP` anual + `ITR` trimestral para TTM) + `yfinance` para cotações/DY.
 - **Nasdaq / NYSE (EUA)**: **SEC EDGAR** (`XBRL companyfacts`, `10-K` + `10-Q` para TTM) + `yfinance` para cotações/DY.
 
-> Para detalhes de arquitetura, fluxo de dados, regras contábeis e cache, consulte [`ARCHITECTURE.md`](ARCHITECTURE.md).
+> Para detalhes de arquitetura, fluxo de dados, regras contábeis, cache, consumo de recursos e opções de hospedagem, consulte [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ![Tela do ZB Invest Panel exibindo fundamentos históricos (10 anos + TTM)](docs/zb-invest-panel.png)
 

@@ -203,3 +203,62 @@ A aplicação utiliza dois níveis de cache local em `backend/data/`:
 
 - **Adicionar novas ações**: editar `config/tickers.yaml` e recarregar a página; na primeira abertura o ativo é sincronizado automaticamente.
 - **Novos provedores de dados**: implementar um módulo em `backend/app/providers/` que retorne `(company_name, list[FundamentalRow])` aplicando `compute_derived_metrics()` e registrá-lo no roteamento de `backend/app/services/sync.py`.
+
+---
+
+## 9. Consumo de Recursos e Opções de Hospedagem
+
+Como o backend FastAPI serve tanto a API REST quanto o bundle estático do frontend (`frontend/dist`) em um único processo, o footprint operacional da aplicação é baixo em uso normal, apresentando picos breves apenas durante a sincronização de arquivos da CVM.
+
+### 9.1 Consumo Medido em Atividade
+
+#### Memória RAM (processo Python/FastAPI)
+
+| Cenário | RAM em uso (RSS) | Pico de RAM |
+|---|---:|---:|
+| Servidor iniciado em repouso (*idle*) | ~136 MB | ~136 MB |
+| Navegação normal (leitura do cache SQLite) | ~151 MB | ~151 MB |
+| Sincronização de ativo dos EUA (SEC EDGAR + `yfinance`) | ~167 MB | ~192 MB |
+| Sincronização de ativo da B3 (CVM `DFP`/`ITR` + `yfinance`) | ~188 MB | ~396 MB |
+
+> O pico próximo de ~400 MB na B3 ocorre temporariamente ao descompactar e filtrar em memória os CSVs de `DFP`/`ITR` da CVM com `pandas`, sendo liberado após a extração. Por isso, **512 MB** fica próximo do limite (risco de OOM somando SO + `uvicorn`); recomenda-se **1 GB de RAM** (ou 512 MB com *swap*).
+
+#### CPU
+
+- **Em repouso / navegação em cache**: ~0% (não há jobs periódicos em background; consultas ao SQLite levam poucos milissegundos).
+- **Durante sincronização**: ~0,2 s de CPU (~1,2 s de tempo real) para um ativo dos EUA e ~3,1 s de CPU (~10,8 s de tempo real) para um ativo da B3. **1 vCPU compartilhada** atende com folga.
+
+#### Disco (ambiente de produção)
+
+| Componente | Tamanho típico | Comportamento de crescimento |
+|---|---:|---|
+| `backend/.venv` | ~282 MB | Fixo (dependências Python) |
+| `backend/data/raw/cvm/` | ~183 MB | Fixo por janela de anos (os ZIPs anuais já contêm todas as empresas da B3) |
+| `backend/data/raw/sec/` | ~20 MB | ~3 a 6 MB por ação dos EUA adicionada |
+| `backend/data/fundamentals.db` | ~1 MB | Crescimento mínimo (fundamentos + 10 anos de cotações diárias) |
+| `frontend/dist/` | ~308 KB | Fixo (`frontend/node_modules` é necessário apenas em tempo de build) |
+| **Total em produção** | **~490 MB** | **1 a 2 GB de disco persistente** garantem folga |
+
+#### Rede
+
+- **Navegação normal**: algumas dezenas de KB de JSON por ativo (servidos do SQLite).
+- **Sincronização**: ~180 MB uma única vez para o histórico de 10 anos de `DFP` da CVM (TTL de 30 dias para anos fechados), ~30 MB por `ITR` ao expirar o TTL de 6 horas, e ~3 a 6 MB por ativo dos EUA na SEC EDGAR (TTL de 12 horas).
+
+### 9.2 Requisitos Mínimos Recomendados
+
+- **CPU**: 1 vCPU compartilhada
+- **RAM**: 1 GB (ou 512 MB + *swap* em disco)
+- **Disco**: 2 GB persistentes (para manter `fundamentals.db` e o cache `backend/data/raw/`)
+- **Rede**: acesso HTTPS de saída liberado para `dados.cvm.gov.br`, `sec.gov` e Yahoo Finance
+
+### 9.3 Opções Gratuitas de Hospedagem Compatíveis
+
+| Opção | Recursos gratuitos | Persistência de disco | Adequação à stack | Observações |
+|---|---|---|---|---|
+| **Oracle Cloud Always Free** | Até 4 OCPUs ARM, 24 GB RAM, 200 GB disco (ou 2× AMD Micro 1 GB) | Sim | **Excelente** | Melhor opção 24/7 sem *sleep*; requer cartão na criação da conta para verificação. |
+| **Google Cloud Free Tier (`e2-micro`)** | 1 VM `e2-micro` (1 GB RAM, 30 GB disco) em regiões elegíveis dos EUA | Sim | **Boa** | Adicionar 1–2 GB de *swap* para folga no `pandas`; limite de 1 GB/mês de tráfego de saída grátis. |
+| **Hugging Face Spaces (Docker)** | Container 2 vCPUs, 16 GB RAM | Não (efêmero) | **Boa (com ressalva)** | Sem cartão e RAM de sobra; ao dormir/reiniciar, o SQLite e o cache CVM/SEC são recriados sob demanda. |
+| **Render Free / Koyeb Free** | 512 MB RAM, container gerenciado | Não (efêmero) | **Limitada** | Risco de OOM na sincronização CVM, *sleep* por inatividade e perda do cache a cada restart. |
+| **Auto-hospedagem + Cloudflare Tunnel** | Hardware próprio (PC/mini-PC/Raspberry Pi) | Sim | **Excelente** | Custo zero de nuvem, HTTPS automático e opção de login via Cloudflare Access (grátis até 50 usuários). |
+
+> **Não recomendado**: **PythonAnywhere Free**, devido às restrições de whitelist para acesso HTTP externo e limitações para ASGI/FastAPI no plano gratuito.
