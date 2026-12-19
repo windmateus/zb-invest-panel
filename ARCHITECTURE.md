@@ -120,7 +120,7 @@ zb-invest-panel/
 ### 4.1 B3 — CVM Dados Abertos (`backend/app/providers/cvm.py`)
 
 - **Resolução de CNPJ**: resolve automaticamente via `fca_cia_aberta_valor_mobiliario_{ano}.csv` (sem necessidade de informar `cnpj` em `config/tickers.yaml`, com suporte opcional a override e fallback por raiz de 4 letras do ticker).
-- **Demonstrações anuais (DFP)**: baixa e mantém em cache local os ZIPs anuais (`DRE`, `BPA`, `BPP`, `DFC_MI` com fallback para `DFC_MD`), sempre priorizando a visão **consolidada (`con`)**, `ORDEM_EXERC == 'ÚLTIMO'` e a maior `VERSAO` (tratando reapresentações).
+- **Demonstrações anuais (DFP)**: baixa via streaming em chunks e mantém em cache local os ZIPs anuais (`DRE`, `BPA`, `BPP`, `DFC_MI` com fallback para `DFC_MD`), fazendo leitura em *streaming* linha a linha diretamente sobre bytes (pré-filtragem por CNPJ antes da decodificação `latin-1` + `csv.DictReader`, sem `pandas`), sempre priorizando a visão **consolidada (`con`)**, `ORDEM_EXERC == 'ÚLTIMO'` e a maior `VERSAO` (tratando reapresentações).
 - **Normalização de escala**: converte `ESCALA_MOEDA` (`MIL` ÷ 1.000; `UNIDADE` ÷ 1.000.000) para **milhões de reais (R$ Mi)**.
 - **Mapeamento de contas**:
   - Contas fixas: `3.01` (Receita Líq), `3.05` (EBIT), `3.06` (Res Fin), `3.08` (Impostos), `3.10` (Op Desc), `3.11` (Lucro Líq), `1.01.01 + 1.01.02` (Caixa&Inv), `2.01.04 + 2.02.01` (Dívida), `2.03` (Patrimônio), `6.01` (FCO), `6.03` (FCF).
@@ -212,21 +212,21 @@ Como o backend FastAPI serve tanto a API REST quanto o bundle estático do front
 
 ### 9.1 Consumo Medido em Atividade
 
-#### Memória RAM (processo Python/FastAPI)
+#### Memória RAM (processo Python/FastAPI — após otimização de *streaming* e *lazy import*)
 
 | Cenário | RAM em uso (RSS) | Pico de RAM |
 |---|---:|---:|
-| Servidor iniciado em repouso (*idle*) | ~136 MB | ~136 MB |
-| Navegação normal (leitura do cache SQLite) | ~151 MB | ~151 MB |
-| Sincronização de ativo dos EUA (SEC EDGAR + `yfinance`) | ~167 MB | ~192 MB |
-| Sincronização de ativo da B3 (CVM `DFP`/`ITR` + `yfinance`) | ~188 MB | ~396 MB |
+| Servidor iniciado em repouso (*idle*) | ~83 MB | ~84 MB |
+| Navegação normal (leitura do cache SQLite) | ~87 MB | ~87 MB |
+| Sincronização de ativo dos EUA (SEC EDGAR + `yfinance`) | ~160 MB | ~171 MB |
+| Sincronização de ativo da B3 (CVM `DFP`/`ITR` + `yfinance`) | ~160 MB | ~171 MB |
 
-> O pico próximo de ~400 MB na B3 ocorre temporariamente ao descompactar e filtrar em memória os CSVs de `DFP`/`ITR` da CVM com `pandas`, sendo liberado após a extração. Por isso, **512 MB** fica próximo do limite (risco de OOM somando SO + `uvicorn`); recomenda-se **1 GB de RAM** (ou 512 MB com *swap*).
+> Com a leitura em *streaming* linha a linha dos ZIPs da CVM (sem carregar os CSVs inteiros em memória nem usar `pandas` no conector `cvm.py`) e carregamento sob demanda (*lazy import*) de `yfinance`/`pandas` apenas em `market.py`, o pico de RAM caiu de **~396 MB** para **~171 MB** (-57%). O consumo agora cabe com folga em ambientes de **512 MB de RAM**.
 
 #### CPU
 
 - **Em repouso / navegação em cache**: ~0% (não há jobs periódicos em background; consultas ao SQLite levam poucos milissegundos).
-- **Durante sincronização**: ~0,2 s de CPU (~1,2 s de tempo real) para um ativo dos EUA e ~3,1 s de CPU (~10,8 s de tempo real) para um ativo da B3. **1 vCPU compartilhada** atende com folga.
+- **Durante sincronização**: ~0,3 s de CPU (~1,3 s de tempo real) para um ativo dos EUA e ~2,7 s de CPU (~3,1 s de tempo real com cache de ZIPs) para um ativo da B3. **1 vCPU compartilhada** atende com folga.
 
 #### Disco (ambiente de produção)
 
@@ -247,7 +247,7 @@ Como o backend FastAPI serve tanto a API REST quanto o bundle estático do front
 ### 9.2 Requisitos Mínimos Recomendados
 
 - **CPU**: 1 vCPU compartilhada
-- **RAM**: 1 GB (ou 512 MB + *swap* em disco)
+- **RAM**: 512 MB (recomendado 1 GB para maior folga com SO + múltiplas requisições)
 - **Disco**: 2 GB persistentes (para manter `fundamentals.db` e o cache `backend/data/raw/`)
 - **Rede**: acesso HTTPS de saída liberado para `dados.cvm.gov.br`, `sec.gov` e Yahoo Finance
 
@@ -256,9 +256,9 @@ Como o backend FastAPI serve tanto a API REST quanto o bundle estático do front
 | Opção | Recursos gratuitos | Persistência de disco | Adequação à stack | Observações |
 |---|---|---|---|---|
 | **Oracle Cloud Always Free** | Até 4 OCPUs ARM, 24 GB RAM, 200 GB disco (ou 2× AMD Micro 1 GB) | Sim | **Excelente** | Melhor opção 24/7 sem *sleep*; requer cartão na criação da conta para verificação. |
-| **Google Cloud Free Tier (`e2-micro`)** | 1 VM `e2-micro` (1 GB RAM, 30 GB disco) em regiões elegíveis dos EUA | Sim | **Boa** | Adicionar 1–2 GB de *swap* para folga no `pandas`; limite de 1 GB/mês de tráfego de saída grátis. |
+| **Google Cloud Free Tier (`e2-micro`)** | 1 VM `e2-micro` (1 GB RAM, 30 GB disco) em regiões elegíveis dos EUA | Sim | **Boa** | Roda com folga na RAM atual; atenção ao limite de 1 GB/mês de tráfego de saída grátis. |
 | **Hugging Face Spaces (Docker)** | Container 2 vCPUs, 16 GB RAM | Não (efêmero) | **Boa (com ressalva)** | Sem cartão e RAM de sobra; ao dormir/reiniciar, o SQLite e o cache CVM/SEC são recriados sob demanda. |
-| **Render Free / Koyeb Free** | 512 MB RAM, container gerenciado | Não (efêmero) | **Limitada** | Risco de OOM na sincronização CVM, *sleep* por inatividade e perda do cache a cada restart. |
+| **Render Free / Koyeb Free** | 512 MB RAM, container gerenciado | Não (efêmero) | **Viável (com ressalvas)** | Com o pico reduzido para ~171 MB já comporta a execução em 512 MB, mas ainda sofre com *sleep* por inatividade e perda do cache em disco efêmero. |
 | **Auto-hospedagem + Cloudflare Tunnel** | Hardware próprio (PC/mini-PC/Raspberry Pi) | Sim | **Excelente** | Custo zero de nuvem, HTTPS automático e opção de login via Cloudflare Access (grátis até 50 usuários). |
 
 > **Não recomendado**: **PythonAnywhere Free**, devido às restrições de whitelist para acesso HTTP externo e limitações para ASGI/FastAPI no plano gratuito.

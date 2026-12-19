@@ -28,13 +28,25 @@ def _fetch_json_cached(url: str, local_path: Path, user_agent: str, force: bool 
     if not force and local_path.exists():
         age = time.time() - local_path.stat().st_mtime
         if age < CACHE_TTL and local_path.stat().st_size > 100:
-            return json.loads(local_path.read_text(encoding="utf-8"))
+            with local_path.open("r", encoding="utf-8") as f:
+                return json.load(f)
 
-    resp = requests.get(url, headers=_sec_headers(user_agent), timeout=60)
-    resp.raise_for_status()
-    data = resp.json()
-    local_path.write_text(json.dumps(data), encoding="utf-8")
-    return data
+    tmp_path = local_path.with_suffix(".json.tmp")
+    try:
+        with requests.get(url, headers=_sec_headers(user_agent), timeout=60, stream=True) as resp:
+            resp.raise_for_status()
+            with tmp_path.open("wb") as out:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if chunk:
+                        out.write(chunk)
+        tmp_path.replace(local_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+    with local_path.open("r", encoding="utf-8") as f:
+        return json.load(f)
 
 
 def resolve_sec_cik(ticker: TickerConfig, user_agent: str) -> tuple[str, str]:

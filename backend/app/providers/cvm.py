@@ -1,12 +1,12 @@
+import csv
 import io
 import re
 import time
 import zipfile
 from datetime import date
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
-import pandas as pd
 import requests
 
 from app.config import CVM_RAW_DIR, TickerConfig
@@ -17,6 +17,9 @@ from app.services.calculator import compute_derived_metrics
 CVM_BASE = "https://dados.cvm.gov.br/dados/CIA_ABERTA/DOC"
 CACHE_TTL_CURRENT_YEAR = 6 * 3600  # 6 hours for current/previous year
 CACHE_TTL_HISTORICAL = 30 * 24 * 3600  # 30 days for older closed years
+DOWNLOAD_CHUNK_SIZE = 65536
+
+StatementRow = dict[str, Any]
 
 
 def _normalize_cnpj(cnpj: str) -> str:
@@ -26,8 +29,26 @@ def _normalize_cnpj(cnpj: str) -> str:
     return cnpj.strip()
 
 
+def _parse_float(value: Optional[str], default: float = 0.0) -> float:
+    if not value:
+        return default
+    try:
+        return float(value.strip())
+    except ValueError:
+        return default
+
+
+def _parse_int(value: Optional[str], default: int = 0) -> int:
+    if not value:
+        return default
+    try:
+        return int(float(value.strip()))
+    except ValueError:
+        return default
+
+
 def _download_cvm_zip(doc_type: str, year: int, force: bool = False) -> Optional[Path]:
-    """Download and cache a CVM ZIP archive (DFP, ITR, or FCA). Returns None on 404."""
+    """Download and cache a CVM ZIP archive (DFP, ITR, or FCA) via chunked streaming. Returns None on 404."""
     CVM_RAW_DIR.mkdir(parents=True, exist_ok=True)
     prefix = doc_type.lower()
     filename = f"{prefix}_cia_aberta_{year}.zip"
@@ -42,33 +63,35 @@ def _download_cvm_zip(doc_type: str, year: int, force: bool = False) -> Optional
             return local_path
 
     url = f"{CVM_BASE}/{doc_type.upper()}/DADOS/{filename}"
+    tmp_path = local_path.with_suffix(".zip.tmp")
     try:
-        resp = requests.get(url, timeout=90)
-        if resp.status_code == 404:
-            return None
-        resp.raise_for_status()
-        local_path.write_bytes(resp.content)
+        with requests.get(url, timeout=90, stream=True) as resp:
+            if resp.status_code == 404:
+                return None
+            resp.raise_for_status()
+            with tmp_path.open("wb") as out:
+                for chunk in resp.iter_content(chunk_size=DOWNLOAD_CHUNK_SIZE):
+                    if chunk:
+                        out.write(chunk)
+        tmp_path.replace(local_path)
         return local_path
     except requests.RequestException:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
         return local_path if local_path.exists() else None
 
 
-def _pick_best_fca_row(matches: pd.DataFrame) -> pd.Series:
+def _pick_best_fca_row(matches: list[dict[str, str]]) -> dict[str, str]:
     """Select the most recent active FCA registration row."""
-    df = matches.copy()
-    if "Data_Fim_Negociacao" in df.columns:
-        active = df[df["Data_Fim_Negociacao"].isna() | (df["Data_Fim_Negociacao"].str.strip() == "")]
-        if not active.empty:
-            df = active
-    sort_cols: list[str] = []
-    if "Data_Referencia" in df.columns:
-        sort_cols.append("Data_Referencia")
-    if "Versao" in df.columns:
-        df["_versao_num"] = pd.to_numeric(df["Versao"], errors="coerce").fillna(0).astype(int)
-        sort_cols.append("_versao_num")
-    if sort_cols:
-        df = df.sort_values(sort_cols)
-    return df.iloc[-1]
+    active = [r for r in matches if not (r.get("Data_Fim_Negociacao") or "").strip()]
+    candidates = active if active else matches
+    candidates.sort(
+        key=lambda r: (
+            (r.get("Data_Referencia") or "").strip(),
+            _parse_int(r.get("Versao"), 0),
+        )
+    )
+    return candidates[-1]
 
 
 def resolve_b3_cnpj(ticker: TickerConfig) -> tuple[str, str]:
@@ -79,7 +102,10 @@ def resolve_b3_cnpj(ticker: TickerConfig) -> tuple[str, str]:
     sym = ticker.symbol.strip().upper()
     current_year = date.today().year
     candidate_years = (current_year, current_year - 1, current_year - 2)
-    fca_frames: list[pd.DataFrame] = []
+
+    root_match = re.match(r"^([A-Z]{4})\d+$", sym)
+    root_re = re.compile(rf"^{root_match.group(1)}\d+$") if root_match else None
+    root_matches_by_year: list[list[dict[str, str]]] = []
 
     for year in candidate_years:
         zip_path = _download_cvm_zip("FCA", year)
@@ -87,39 +113,48 @@ def resolve_b3_cnpj(ticker: TickerConfig) -> tuple[str, str]:
             continue
         csv_name = f"fca_cia_aberta_valor_mobiliario_{year}.csv"
         try:
+            exact_matches: list[dict[str, str]] = []
+            year_root_matches: list[dict[str, str]] = []
             with zipfile.ZipFile(zip_path, "r") as zf:
                 if csv_name not in zf.namelist():
                     continue
-                with zf.open(csv_name) as f:
-                    df = pd.read_csv(f, sep=";", encoding="latin-1", dtype=str)
-            if "Codigo_Negociacao" not in df.columns:
-                continue
-            df["_code_norm"] = df["Codigo_Negociacao"].fillna("").str.strip().str.upper()
-            fca_frames.append(df)
+                with zf.open(csv_name) as raw_f:
+                    text_stream = io.TextIOWrapper(
+                        raw_f, encoding="latin-1", errors="replace", newline=""
+                    )
+                    reader = csv.DictReader(text_stream, delimiter=";")
+                    if not reader.fieldnames or "Codigo_Negociacao" not in reader.fieldnames:
+                        continue
+                    for row in reader:
+                        code = (row.get("Codigo_Negociacao") or "").strip().upper()
+                        if code == sym:
+                            exact_matches.append(row)
+                        elif root_re and root_re.match(code):
+                            year_root_matches.append(row)
 
-            matches = df[df["_code_norm"] == sym]
-            if not matches.empty:
-                row = _pick_best_fca_row(matches)
-                cnpj = _normalize_cnpj(str(row["CNPJ_Companhia"]))
-                name = str(row.get("Nome_Empresarial", "") or ticker.name or sym).strip()
+            if exact_matches:
+                best = _pick_best_fca_row(exact_matches)
+                cnpj = _normalize_cnpj(str(best.get("CNPJ_Companhia") or ""))
+                name = str(best.get("Nome_Empresarial") or ticker.name or sym).strip()
                 return cnpj, name
+
+            if year_root_matches:
+                root_matches_by_year.append(year_root_matches)
         except Exception:
             continue
 
     # Fallback: match by 4-letter ticker root (e.g. units like XXXX11 via XXXX3/XXXX4) if unambiguous
-    root_match = re.match(r"^([A-Z]{4})\d+$", sym)
-    if root_match:
-        root_re = re.compile(rf"^{root_match.group(1)}\d+$")
-        for df in fca_frames:
-            matches = df[df["_code_norm"].str.match(root_re, na=False)]
-            if matches.empty:
-                continue
-            cnpjs = {_normalize_cnpj(str(c)) for c in matches["CNPJ_Companhia"].dropna()}
-            if len(cnpjs) == 1:
-                row = _pick_best_fca_row(matches)
-                cnpj = _normalize_cnpj(str(row["CNPJ_Companhia"]))
-                name = str(row.get("Nome_Empresarial", "") or ticker.name or sym).strip()
-                return cnpj, name
+    for matches in root_matches_by_year:
+        cnpjs = {
+            _normalize_cnpj(str(r.get("CNPJ_Companhia") or ""))
+            for r in matches
+            if (r.get("CNPJ_Companhia") or "").strip()
+        }
+        if len(cnpjs) == 1:
+            best = _pick_best_fca_row(matches)
+            cnpj = _normalize_cnpj(str(best.get("CNPJ_Companhia") or ""))
+            name = str(best.get("Nome_Empresarial") or ticker.name or sym).strip()
+            return cnpj, name
 
     raise ValueError(
         f"Não foi possível resolver o CNPJ para {sym} automaticamente via CVM FCA."
@@ -132,103 +167,124 @@ def _read_statement_from_zip(
     statement: str,
     year: int,
     cnpj: str,
-) -> pd.DataFrame:
-    """Read a specific statement (DRE, BPA, BPP, DFC_MI, DFC_MD) for a given CNPJ."""
+) -> list[StatementRow]:
+    """Stream-read a specific CVM statement (DRE, BPA, BPP, DFC_MI, DFC_MD) for a given CNPJ."""
     prefix = doc_type.lower()
+    cnpj_bytes = cnpj.encode("ascii", errors="ignore")
+
     for scope in ("con", "ind"):
         csv_name = f"{prefix}_cia_aberta_{statement}_{scope}_{year}.csv"
+        header_line = ""
+        matched_lines: list[str] = []
         try:
             with zipfile.ZipFile(zip_path, "r") as zf:
                 if csv_name not in zf.namelist():
                     continue
-                with zf.open(csv_name) as f:
-                    raw_bytes = f.read()
+                # Stream raw bytes line-by-line and pre-filter by CNPJ before decoding
+                with zf.open(csv_name) as raw_f:
+                    raw_header = raw_f.readline()
+                    if not raw_header:
+                        continue
+                    header_line = raw_header.decode("latin-1", errors="replace")
+                    for raw_line in raw_f:
+                        if cnpj_bytes in raw_line:
+                            matched_lines.append(raw_line.decode("latin-1", errors="replace"))
         except Exception:
             continue
 
-        # Fast line pre-filter by CNPJ before pandas parsing (CVM files can have 500k+ rows)
-        lines = raw_bytes.decode("latin-1", errors="replace").splitlines()
-        if not lines:
-            continue
-        header = lines[0]
-        matched = [line for line in lines[1:] if cnpj in line]
-        if not matched:
+        if not matched_lines:
             continue
 
-        df = pd.read_csv(
-            io.StringIO("\n".join([header] + matched)),
-            sep=";",
-            dtype=str,
+        reader = csv.DictReader(
+            io.StringIO(header_line + "".join(matched_lines)),
+            delimiter=";",
         )
-        df = df[df["CNPJ_CIA"].str.strip() == cnpj]
-        if df.empty:
+        fieldnames = set(reader.fieldnames or [])
+        has_ordem = "ORDEM_EXERC" in fieldnames
+        has_dt_ini = "DT_INI_EXERC" in fieldnames
+        has_escala = "ESCALA_MOEDA" in fieldnames
+
+        parsed_rows: list[StatementRow] = []
+        max_ver_by_group: dict[tuple[str, str], int] = {}
+
+        for row in reader:
+            if (row.get("CNPJ_CIA") or "").strip() != cnpj:
+                continue
+            if has_ordem and (row.get("ORDEM_EXERC") or "").strip().upper() != "ÚLTIMO":
+                continue
+
+            dt_fim = (row.get("DT_FIM_EXERC") or "").strip()
+            dt_ini = (row.get("DT_INI_EXERC") or "").strip() if has_dt_ini else ""
+            versao = _parse_int(row.get("VERSAO"), 1)
+            vl_conta = _parse_float(row.get("VL_CONTA"), 0.0)
+            escala = (row.get("ESCALA_MOEDA") or "MIL").strip().upper() if has_escala else "MIL"
+            divisor = 1_000_000.0 if escala == "UNIDADE" else 1_000.0
+
+            group_key = (dt_fim, dt_ini)
+            prev_max = max_ver_by_group.get(group_key)
+            if prev_max is None or versao > prev_max:
+                max_ver_by_group[group_key] = versao
+
+            parsed_rows.append(
+                {
+                    "cd_conta": (row.get("CD_CONTA") or "").strip(),
+                    "ds_conta": row.get("DS_CONTA") or "",
+                    "dt_fim_exerc": dt_fim,
+                    "dt_ini_exerc": dt_ini,
+                    "versao": versao,
+                    "val_mi": vl_conta / divisor,
+                }
+            )
+
+        if not parsed_rows:
             continue
 
-        # Filter ORDEM_EXERC == 'ÚLTIMO'
-        if "ORDEM_EXERC" in df.columns:
-            df = df[df["ORDEM_EXERC"].str.strip().str.upper() == "ÚLTIMO"]
-        if df.empty:
-            continue
+        # Keep only latest VERSAO per (DT_FIM_EXERC, DT_INI_EXERC)
+        latest_rows = [
+            r
+            for r in parsed_rows
+            if r["versao"] == max_ver_by_group[(r["dt_fim_exerc"], r["dt_ini_exerc"])]
+        ]
+        if latest_rows:
+            return latest_rows
 
-        # Convert numeric columns
-        df["VL_CONTA_NUM"] = pd.to_numeric(df["VL_CONTA"], errors="coerce").fillna(0.0)
-        df["VERSAO_NUM"] = pd.to_numeric(df["VERSAO"], errors="coerce").fillna(1).astype(int)
-
-        # Normalize to millions based on ESCALA_MOEDA
-        escala = df["ESCALA_MOEDA"].str.strip().str.upper() if "ESCALA_MOEDA" in df.columns else "MIL"
-        divisor = escala.map({"MIL": 1_000.0, "UNIDADE": 1_000_000.0}).fillna(1_000.0)
-        df["VAL_MI"] = df["VL_CONTA_NUM"] / divisor
-
-        # Keep latest VERSAO per DT_FIM_EXERC (and DT_INI_EXERC if present)
-        group_cols = ["DT_FIM_EXERC"]
-        if "DT_INI_EXERC" in df.columns:
-            group_cols.append("DT_INI_EXERC")
-        max_ver = df.groupby(group_cols)["VERSAO_NUM"].transform("max")
-        df = df[df["VERSAO_NUM"] == max_ver]
-        return df
-
-    return pd.DataFrame()
+    return []
 
 
-def _get_account(df: pd.DataFrame, code: str) -> Optional[float]:
-    if df.empty:
-        return None
-    sub = df[df["CD_CONTA"].str.strip() == code]
-    if sub.empty:
-        return None
-    return float(sub["VAL_MI"].iloc[0])
+def _get_account(rows: list[StatementRow], code: str) -> Optional[float]:
+    for r in rows:
+        if r["cd_conta"] == code:
+            return float(r["val_mi"])
+    return None
 
 
 def _get_leaf_sum(
-    df: pd.DataFrame,
+    rows: list[StatementRow],
     code_prefix: str,
     include_patterns: list[str],
     exclude_patterns: list[str],
 ) -> Optional[float]:
     """Sum leaf-level CVM accounts under `code_prefix` matching description regex patterns."""
-    if df.empty:
-        return None
-    sub = df[df["CD_CONTA"].str.strip().str.startswith(code_prefix)].copy()
-    if sub.empty:
+    sub = [r for r in rows if r["cd_conta"].startswith(code_prefix)]
+    if not sub:
         return None
 
     # Identify leaf codes (no other code in `sub` has this code + '.' as prefix)
-    all_codes = set(sub["CD_CONTA"].str.strip())
-    leaf_mask = sub["CD_CONTA"].str.strip().apply(
-        lambda c: not any(other.startswith(c + ".") for other in all_codes)
-    )
-    leaves = sub[leaf_mask]
+    all_codes = {r["cd_conta"] for r in sub}
+    leaves = [
+        r for r in sub if not any(other.startswith(r["cd_conta"] + ".") for other in all_codes)
+    ]
 
     inc_re = re.compile("|".join(include_patterns), re.IGNORECASE)
     exc_re = re.compile("|".join(exclude_patterns), re.IGNORECASE) if exclude_patterns else None
 
     matched_vals: list[float] = []
-    for _, row in leaves.iterrows():
-        desc = str(row.get("DS_CONTA", ""))
+    for r in leaves:
+        desc = str(r.get("ds_conta", ""))
         if inc_re.search(desc):
             if exc_re and exc_re.search(desc):
                 continue
-            matched_vals.append(float(row["VAL_MI"]))
+            matched_vals.append(float(r["val_mi"]))
 
     if not matched_vals:
         return None
@@ -236,12 +292,12 @@ def _get_leaf_sum(
 
 
 def _extract_period_metrics(
-    dre: pd.DataFrame,
-    bpa: pd.DataFrame,
-    bpp: pd.DataFrame,
-    dfc: pd.DataFrame,
+    dre: list[StatementRow],
+    bpa: list[StatementRow],
+    bpp: list[StatementRow],
+    dfc: list[StatementRow],
 ) -> dict[str, Optional[float]]:
-    """Extract raw flow + balance metrics (in BRL millions) from filtered CVM frames."""
+    """Extract raw flow + balance metrics (in BRL millions) from filtered CVM statement rows."""
     # DRE
     receita_liq = _get_account(dre, "3.01")
     ebit = _get_account(dre, "3.05")
@@ -339,21 +395,23 @@ def _extract_period_metrics(
     }
 
 
-def _filter_ytd(df: pd.DataFrame, end_date: str) -> pd.DataFrame:
+def _filter_end_date(rows: list[StatementRow], end_date: str) -> list[StatementRow]:
+    return [r for r in rows if r["dt_fim_exerc"] == end_date]
+
+
+def _filter_ytd(rows: list[StatementRow], end_date: str) -> list[StatementRow]:
     """Keep the YTD rows ending at `end_date` (DT_INI_EXERC == YYYY-01-01)."""
-    if df.empty:
-        return df
-    sub = df[df["DT_FIM_EXERC"].str.strip() == end_date]
-    if sub.empty or "DT_INI_EXERC" not in sub.columns:
+    sub = _filter_end_date(rows, end_date)
+    if not sub:
         return sub
     year = end_date[:4]
-    ytd = sub[sub["DT_INI_EXERC"].str.strip().str.startswith(f"{year}-01-")]
-    return ytd if not ytd.empty else sub
+    ytd = [r for r in sub if r["dt_ini_exerc"].startswith(f"{year}-01-")]
+    return ytd if ytd else sub
 
 
-def _load_cvm_statement_dfc(zip_path: Path, doc_type: str, year: int, cnpj: str) -> pd.DataFrame:
+def _load_cvm_statement_dfc(zip_path: Path, doc_type: str, year: int, cnpj: str) -> list[StatementRow]:
     dfc = _read_statement_from_zip(zip_path, doc_type, "DFC_MI", year, cnpj)
-    if dfc.empty:
+    if not dfc:
         dfc = _read_statement_from_zip(zip_path, doc_type, "DFC_MD", year, cnpj)
     return dfc
 
@@ -377,19 +435,19 @@ def fetch_b3_fundamentals(
         if not zip_path:
             continue
         dre = _read_statement_from_zip(zip_path, "DFP", "DRE", yr, cnpj)
-        if dre.empty:
+        if not dre:
             continue
         bpa = _read_statement_from_zip(zip_path, "DFP", "BPA", yr, cnpj)
         bpp = _read_statement_from_zip(zip_path, "DFP", "BPP", yr, cnpj)
         dfc = _load_cvm_statement_dfc(zip_path, "DFP", yr, cnpj)
 
-        end_dates = sorted(dre["DT_FIM_EXERC"].str.strip().unique())
+        end_dates = sorted({r["dt_fim_exerc"] for r in dre})
         end_date = end_dates[-1]
         metrics = _extract_period_metrics(
-            dre[dre["DT_FIM_EXERC"].str.strip() == end_date],
-            bpa[bpa["DT_FIM_EXERC"].str.strip() == end_date] if not bpa.empty else bpa,
-            bpp[bpp["DT_FIM_EXERC"].str.strip() == end_date] if not bpp.empty else bpp,
-            dfc[dfc["DT_FIM_EXERC"].str.strip() == end_date] if not dfc.empty else dfc,
+            _filter_end_date(dre, end_date),
+            _filter_end_date(bpa, end_date),
+            _filter_end_date(bpp, end_date),
+            _filter_end_date(dfc, end_date),
         )
         annual_data[end_date] = metrics
 
@@ -411,9 +469,9 @@ def fetch_b3_fundamentals(
         if not itr_zip:
             continue
         itr_dre = _read_statement_from_zip(itr_zip, "ITR", "DRE", itr_year, cnpj)
-        if itr_dre.empty:
+        if not itr_dre:
             continue
-        itr_ends = sorted(d for d in itr_dre["DT_FIM_EXERC"].str.strip().unique() if d > latest_dfp_end)
+        itr_ends = sorted({r["dt_fim_exerc"] for r in itr_dre if r["dt_fim_exerc"] > latest_dfp_end})
         if not itr_ends:
             continue
         cand_end = itr_ends[-1]
@@ -431,19 +489,19 @@ def fetch_b3_fundamentals(
         prior_dre = _read_statement_from_zip(prior_zip, "ITR", "DRE", itr_year - 1, cnpj)
         prior_dfc = _load_cvm_statement_dfc(prior_zip, "ITR", itr_year - 1, cnpj)
 
-        if prior_dre.empty:
+        if not prior_dre:
             continue
 
         cur_m = _extract_period_metrics(
             _filter_ytd(itr_dre, cand_end),
-            itr_bpa[itr_bpa["DT_FIM_EXERC"].str.strip() == cand_end] if not itr_bpa.empty else itr_bpa,
-            itr_bpp[itr_bpp["DT_FIM_EXERC"].str.strip() == cand_end] if not itr_bpp.empty else itr_bpp,
+            _filter_end_date(itr_bpa, cand_end),
+            _filter_end_date(itr_bpp, cand_end),
             _filter_ytd(itr_dfc, cand_end),
         )
         prev_m = _extract_period_metrics(
             _filter_ytd(prior_dre, prior_end),
-            pd.DataFrame(),
-            pd.DataFrame(),
+            [],
+            [],
             _filter_ytd(prior_dfc, prior_end),
         )
         base_m = annual_data[latest_dfp_end]

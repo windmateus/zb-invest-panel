@@ -1,14 +1,14 @@
 from datetime import date
 from typing import Optional
 
-import pandas as pd
-import yfinance as yf
-
 from app.models import PricePoint
 
 
 def fetch_price_history(yf_symbol: str, years: int = 10) -> list[PricePoint]:
     """Fetch historical daily closing prices (split-adjusted) for the last `years` years via yfinance."""
+    import pandas as pd
+    import yfinance as yf
+
     ticker = yf.Ticker(yf_symbol)
     hist = ticker.history(period=f"{years}y", auto_adjust=False)
 
@@ -47,6 +47,9 @@ def fetch_market_dy(
     result: dict[str, Optional[float]] = {p: None for p in period_ends}
     if ttm_end:
         result[ttm_end] = None
+
+    import pandas as pd
+    import yfinance as yf
 
     try:
         ticker = yf.Ticker(yf_symbol)
